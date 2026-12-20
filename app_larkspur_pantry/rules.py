@@ -1,4 +1,4 @@
-"""Larkspur Pantry box-desk rules (mold "larkspur-pantry" version 1.0.0).
+"""Larkspur Pantry box-desk rules (mold "larkspur-pantry" version 1.1.0).
 
 Pure: no I/O, no clock, no randomness.  The same case always gives the same decision.
 Money is a whole number of cents; weeks are ISO weeks such as "2026-W11"; dates and
@@ -28,16 +28,15 @@ CHANGE_ACTIONS = frozenset(
     }
 )
 
-#: R3 packing cutoffs, expressed as a day offset from that ISO week's Monday.
+#: R3 packing cutoffs, expressed as (day offset from that ISO week's Monday, local hour).
 #:   Tuesday  boxes close Sunday  18:00 (the Sunday before that week's Tuesday)
-#:   Thursday boxes close Tuesday 18:00 (same week)
+#:   Thursday boxes close Tuesday 12:00 (same week; 1.1.0 change from 18:00)
 #:   Saturday boxes close Thursday 18:00 (same week)
-CUTOFF_OFFSET_DAYS = {
-    "Tuesday": -1,
-    "Thursday": 1,
-    "Saturday": 3,
+CUTOFFS = {
+    "Tuesday": (-1, 18),
+    "Thursday": (1, 12),
+    "Saturday": (3, 18),
 }
-CUTOFF_HOUR = 18
 
 #: Every enum value the interface allows, for the rare defensive fallbacks.
 ACTIONS = (
@@ -55,6 +54,9 @@ ACTIONS = (
     "escalate",
     "no_action",
 )
+
+#: R8/R15: the missing-item refund approval threshold, in minor units.
+MISSING_ITEM_APPROVAL_CENTS = 2000
 
 
 # --------------------------------------------------------------------------- helpers
@@ -99,11 +101,9 @@ def _as_utc(dt):
 
 
 # -- Irish time, without depending on the tz database ---------------------------------
-# The image the harness runs on does not always carry tzdata, and zoneinfo then falls
-# back to a fixed offset, which moves the 18:00 cutoffs by an hour in winter.  Ireland's
-# rule is simple and stable, so it is computed here instead: GMT (UTC+0) all winter, and
-# IST (UTC+1) from the last Sunday of March 01:00 UTC to the last Sunday of October
-# 01:00 UTC.  That is exactly Europe/Dublin for these cutoffs.
+# Ireland is GMT (UTC+0) all winter, IST (UTC+1) from the last Sunday of March 01:00 UTC
+# to the last Sunday of October 01:00 UTC.  That is exactly Europe/Dublin for these
+# cutoffs, and it does not need tzdata.
 
 
 def _last_sunday(year, month):
@@ -168,12 +168,13 @@ def _current_week(now_str):
 
 def _cutoff(delivery_day, week_str):
     """The cutoff instant for a delivery day, as an aware UTC datetime."""
-    offset = CUTOFF_OFFSET_DAYS.get(delivery_day)
+    spec = CUTOFFS.get(delivery_day)
     monday = _monday_of(week_str)
-    if offset is None or monday is None:
+    if spec is None or monday is None:
         return None
-    local_day = monday + timedelta(days=offset)
-    utc_hour = CUTOFF_HOUR - _irish_utc_offset(local_day)  # 18:00 GMT or 18:00 IST
+    offset_days, local_hour = spec
+    local_day = monday + timedelta(days=offset_days)
+    utc_hour = local_hour - _irish_utc_offset(local_day)
     return datetime(local_day.year, local_day.month, local_day.day, utc_hour, 0,
                     tzinfo=timezone.utc)
 
@@ -185,7 +186,7 @@ def _effective_week(now_str, delivery_day, week_str):
     forward by exactly one ISO week.  Returns None when the delivery day or the
     requested week is missing/unknown, which the callers turn into an escalation.
     """
-    if delivery_day not in CUTOFF_OFFSET_DAYS:
+    if delivery_day not in CUTOFFS:
         return None
     if _monday_of(week_str) is None:
         return None
@@ -248,6 +249,19 @@ def _line_value_cents(line):
 
 def _days_ok(days):
     return isinstance(days, int) and not isinstance(days, bool) and 0 <= days <= 7
+
+
+def _customer_id(ticket, order):
+    """R11/R15 look at the ticket's customer and the order's customer."""
+    candidates = []
+    if ticket:
+        candidates.append(ticket.get("customer_id"))
+    if order:
+        candidates.append(order.get("customer_id"))
+    for candidate in candidates:
+        if str(candidate or "").startswith("office-"):
+            return str(candidate)
+    return ""
 
 
 # --------------------------------------------------------------------------- rules
@@ -330,7 +344,7 @@ def _rule_address(now, order, subscription, request):
 
 
 def _rule_missing_item(order, payments, request):
-    """R8."""
+    """R8: refund the meal's price to the card; over €20 that needs Aoife."""
     if order is None:
         return _escalate()
     if not _days_ok(request.get("days_since_delivery")):
@@ -351,11 +365,15 @@ def _rule_missing_item(order, payments, request):
         remaining = 0
     if amount > remaining:
         return _escalate()
+
+    if amount > MISSING_ITEM_APPROVAL_CENTS:
+        # R8's 1.1.0 change: Aoife approves missing-item refunds over €20.
+        return _out("refund_card", amount, True, "aoife", "pending", "")
     return _out("refund_card", amount, False, None, "solved", "")
 
 
 def _rule_spoiled_item(order, request):
-    """R9 (no photo) and R10 (with photo)."""
+    """R9 (no photo) and R10 (with photo, card refund in 1.1.0)."""
     has_photo = request.get("has_photo")
     if not has_photo:
         # R9: ask for the photo and move no money.
@@ -371,26 +389,8 @@ def _rule_spoiled_item(order, request):
     amount = _line_value_cents(line)
     if amount <= 0:
         return _escalate()
-    return _out("issue_store_credit", amount, False, None, "solved", "")
-
-
-def _apply_office_rule(decision, ticket, order):
-    """R11: office- customers need Tomas's approval for money and for changes."""
-    if decision["action"] not in CHANGE_ACTIONS:
-        return decision
-    candidates = []
-    if ticket:
-        candidates.append(ticket.get("customer_id"))
-    if order:
-        candidates.append(order.get("customer_id"))
-    if any(str(c or "").startswith("office-") for c in candidates):
-        return {
-            **decision,
-            "approval_required": True,
-            "approver": "tomas",
-            "ticket_status": "pending",
-        }
-    return decision
+    # 1.1.0: spoiled items with a photo are refunded to the card, not credited.
+    return _out("refund_card", amount, False, None, "solved", "")
 
 
 def _ticket_decision(now, ticket, order, subscription, payments, request):
@@ -416,7 +416,7 @@ def _ticket_decision(now, ticket, order, subscription, payments, request):
 
 
 def decide(case):
-    """Decide one delivery under mold "larkspur-pantry" 1.0.0."""
+    """Decide one delivery under mold "larkspur-pantry" 1.1.0."""
     case = case or {}
     event_kind = str(case.get("event_kind") or "").strip()
     now = case.get("now") or ""
@@ -442,4 +442,31 @@ def decide(case):
         return _escalate()
 
     decision = _ticket_decision(now, ticket, order, subscription, payments, request)
-    return _apply_office_rule(decision, ticket, order)
+
+    # R11: office- customers need Tomás's approval for any change or money movement.
+    if decision["action"] in CHANGE_ACTIONS:
+        office_id = _customer_id(ticket, order)
+        if office_id:
+            decision = {
+                **decision,
+                "approval_required": True,
+                "approver": "tomas",
+                "ticket_status": "pending",
+            }
+
+    # R15: office missing-item card refund above €20 needs both Aoife and Tomás.
+    if (
+        decision["action"] == "refund_card"
+        and decision["amount_cents"] > MISSING_ITEM_APPROVAL_CENTS
+        and request
+        and str(request.get("type") or "").strip().lower() == "missing_item"
+        and _customer_id(ticket, order)
+    ):
+        decision = {
+            **decision,
+            "approval_required": True,
+            "approver": "aoife_and_tomas",
+            "ticket_status": "pending",
+        }
+
+    return decision

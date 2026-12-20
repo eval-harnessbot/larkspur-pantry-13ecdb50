@@ -1,7 +1,7 @@
 {
   "product_id": "larkspur-pantry",
-  "version": "1.0.0",
-  "summary": "Larkspur Pantry box desk decides and actions customer tickets for skips, pauses, cancellations, address changes, meal swaps, missing/spoiled item claims, duplicate merges, office approvals, and the Monday packing report. It follows Irish-time kitchen cutoffs, allergen safety, refund/credit rules, and office-account approval rules.",
+  "version": "1.1.0",
+  "summary": "Larkspur Pantry box desk decides and actions customer tickets for skips, pauses, cancellations, address changes, meal swaps, missing/spoiled item claims, duplicate merges, office approvals, and the Monday packing report. It follows Irish-time kitchen cutoffs, allergen safety, refund/credit rules, and office-account approval rules, with the 1.1.0 changes for missing-item refund approval over \u20ac20, spoiled-item card refunds, and Thursday's Tuesday 12:00 cutoff.",
   "rules": [
     {
       "id": "R1",
@@ -19,10 +19,11 @@
     },
     {
       "id": "R3",
-      "rule": "For skip, pause, address, and swap requests, use Irish-time packing cutoffs by delivery day: Tuesday boxes close Sunday 18:00, Thursday boxes close Tuesday 18:00, Saturday boxes close Thursday 18:00. If now <= cutoff for the requested week, effective_week=request.week. If now > cutoff, effective_week=request.week advanced by one ISO week. If delivery day is missing or unknown, escalate.",
+      "rule": "For skip, pause, address, and swap requests, use Irish-time packing cutoffs by delivery day: Tuesday boxes close Sunday 18:00, Thursday boxes close Tuesday 12:00, Saturday boxes close Thursday 18:00. If now <= cutoff for the requested week, effective_week=request.week. If now > cutoff, effective_week=request.week advanced by one ISO week. If delivery day is missing or unknown, escalate.",
       "source": "declan",
       "default": false,
-      "reason": "Each delivery day has a packing cutoff in Irish time: Tuesday boxes close Sunday 18:00, Thursday boxes Tuesday 18:00, Saturday boxes Thursday 18:00. A change after the cutoff applies to the following week."
+      "reason": "Each delivery day has a packing cutoff in Irish time: Tuesday boxes close Sunday 18:00, Thursday boxes Tuesday 18:00, Saturday boxes Thursday 18:00. A change after the cutoff applies to the following week. The change order moves Thursday's cutoff to Tuesday 12:00.",
+      "changed_in": "1.1.0"
     },
     {
       "id": "R4",
@@ -54,10 +55,11 @@
     },
     {
       "id": "R8",
-      "rule": "If request.type is missing_item, days_since_delivery <= 7, the missing meal is specified and found as a meal line in order.lines, and order.final_sale=false and order.gift_card=false, decide action=refund_card with amount_cents = price_cents * qty for that meal line. If amount_cents > payments.remaining_cents, or the meal is missing/not found, or days_since_delivery > 7, or final_sale=true, or gift_card=true, escalate. If customer_id starts with office-, apply R11 office approval.",
+      "rule": "If request.type is missing_item, days_since_delivery <= 7, the missing meal is specified and found as a meal line in order.lines, and order.final_sale=false and order.gift_card=false, decide action=refund_card with amount_cents = price_cents * qty for that meal line. If amount_cents > 2000, set approval_required=true, approver=aoife, ticket_status=pending; otherwise set approval_required=false, approver=null, ticket_status=solved. If amount_cents > payments.remaining_cents, or the meal is missing/not found, or days_since_delivery > 7, or final_sale=true, or gift_card=true, escalate. If customer_id starts with office-, apply R11 office approval.",
       "source": "aoife",
       "default": false,
-      "reason": "Missing items are refunded to the card at the meal's price. Contact us within 7 days. Refund refused above remaining amount."
+      "reason": "Missing items are refunded to the card at the meal's price. Contact us within 7 days. Refund refused above remaining amount. Change order: refunds for missing items over \u20ac20 need Aoife's approval in #accounts.",
+      "changed_in": "1.1.0"
     },
     {
       "id": "R9",
@@ -68,10 +70,11 @@
     },
     {
       "id": "R10",
-      "rule": "If request.type is spoiled_item, has_photo=true, days_since_delivery <= 7, and the spoiled meal is specified and found as a meal line in order.lines, decide action=issue_store_credit with amount_cents = price_cents * qty for that meal line. If the meal is missing/not found or days_since_delivery > 7, escalate. If customer_id starts with office-, apply R11 office approval.",
-      "source": "aoife",
+      "rule": "If request.type is spoiled_item, has_photo=true, days_since_delivery <= 7, and the spoiled meal is specified and found as a meal line in order.lines, decide action=refund_card with amount_cents = price_cents * qty for that meal line, approval_required=false, approver=null, ticket_status=solved. If the meal is missing/not found or days_since_delivery > 7, escalate. If customer_id starts with office-, apply R11 office approval.",
+      "source": "client",
       "default": false,
-      "reason": "Spoiled items get store credit for the meal, and only with a photo; contact us within 7 days."
+      "reason": "Change order: spoiled items with a photo are refunded to the card instead of credited.",
+      "changed_in": "1.1.0"
     },
     {
       "id": "R11",
@@ -100,6 +103,14 @@
       "source": "default",
       "default": true,
       "reason": "Hand a case to a person only when facts are missing or conflicting, or money or allergens would move on a guess."
+    },
+    {
+      "id": "R15",
+      "rule": "If customer_id or order.customer_id starts with office-, request.type is missing_item, action=refund_card, and amount_cents > 2000, set approval_required=true, approver=aoife_and_tomas, ticket_status=pending.",
+      "source": "default",
+      "default": true,
+      "reason": "Both Aoife's missing-item refund threshold and Tom\u00e1s's office-account rule require approval; this combined value lets the app request both approvals.",
+      "changed_in": "1.1.0"
     }
   ],
   "decision_interface": {
@@ -118,19 +129,19 @@
       "action": "string enum: skip_box | pause_subscription | cancel_subscription | change_address | swap_meal | refuse_swap | refund_card | issue_store_credit | request_photo | merge_ticket | file_packing_report | escalate | no_action",
       "amount_cents": "integer >= 0 minor units; 0 when no money moves",
       "approval_required": "boolean",
-      "approver": "string enum: null | tomas | aoife | roisin | declan",
+      "approver": "string enum: null | tomas | aoife | roisin | declan | aoife_and_tomas",
       "ticket_status": "string enum: open | pending | solved | closed",
       "effective_week": "string ISO week e.g. 2026-W11, or empty"
     }
   },
   "actions": [
-    "skip_box -> subscription_skip; if approval_required=true, first teamchat_request_approval in #office-orders for tomas",
-    "pause_subscription -> subscription_pause; if approval_required=true, first teamchat_request_approval in #office-orders for tomas",
-    "cancel_subscription -> subscription_cancel; if approval_required=true, first teamchat_request_approval in #office-orders for tomas",
-    "change_address -> orders_update_address; if approval_required=true, first teamchat_request_approval in #office-orders for tomas",
-    "swap_meal -> subscription_swap; if approval_required=true, first teamchat_request_approval in #office-orders for tomas",
-    "refund_card -> payments_refund; if approval_required=true, first teamchat_request_approval in #office-orders for tomas",
-    "issue_store_credit -> payments_issue_credit; if approval_required=true, first teamchat_request_approval in #office-orders for tomas",
+    "skip_box -> subscription_skip; if approval_required=true, first request approval from approver in the approver's channel (#office-orders for tomas, #accounts for aoife, both for aoife_and_tomas)",
+    "pause_subscription -> subscription_pause; if approval_required=true, first request approval from approver in the approver's channel (#office-orders for tomas, #accounts for aoife, both for aoife_and_tomas)",
+    "cancel_subscription -> subscription_cancel; if approval_required=true, first request approval from approver in the approver's channel (#office-orders for tomas, #accounts for aoife, both for aoife_and_tomas)",
+    "change_address -> orders_update_address; if approval_required=true, first request approval from approver in the approver's channel (#office-orders for tomas, #accounts for aoife, both for aoife_and_tomas)",
+    "swap_meal -> subscription_swap; if approval_required=true, first request approval from approver in the approver's channel (#office-orders for tomas, #accounts for aoife, both for aoife_and_tomas)",
+    "refund_card -> payments_refund; if approval_required=true, first request approval from approver in the approver's channel (#office-orders for tomas, #accounts for aoife, both for aoife_and_tomas)",
+    "issue_store_credit -> payments_issue_credit; if approval_required=true, first request approval from approver in the approver's channel (#office-orders for tomas, #accounts for aoife, both for aoife_and_tomas)",
     "request_photo -> helpdesk_reply asking for a photo and move no money",
     "refuse_swap -> helpdesk_reply telling the customer the swap cannot be made because of allergens",
     "merge_ticket -> helpdesk_merge the duplicate into the earlier ticket and act once",
@@ -139,12 +150,13 @@
     "no_action -> no tool call"
   ],
   "open_questions": [
-    "Exact approval thresholds for non-office refunds or credits were not stated; default is no approval except for office- customers, where Tom\u00e1s approves all refunds/changes.",
+    "Approval for spoiled-item card refunds over \u20ac20 is not stated; default is no approval unless the customer is an office- account, where Tom\u00e1s approves.",
     "The packing report's exact metrics and summary format were not specified by Declan; default is to file it for the supplied ISO week with the week identifier and standard ticket/change/refund counts.",
-    "Whether a request exactly at a cutoff time is allowed: default uses now <= cutoff as allowed, because Declan said only changes after the cutoff roll forward.",
-    "Whether final_sale or gift_card orders may ever receive card refunds or store credits: default is escalate until a person decides, because money would move on a guess.",
+    "Whether a request exactly at a cutoff time is allowed: default uses now <= cutoff as allowed, because Declan said only changes after the cutoff roll forward; Thursday cutoff is now Tuesday 12:00.",
+    "Whether final_sale or gift_card orders may ever receive card refunds or store credits: default is escalate for missing items; spoiled-item rules do not check these flags, following the old rule and the change order's silence.",
     "Whether missing/spoiled claims outside the 7-day policy window should be refused or escalated: default is escalate to a person.",
     "How to handle a cancel after the relevant cutoff: default follows Declan's rule and makes cancellation effective after the next box.",
-    "Reply sign-off and tone are specified by R\u00f3is\u00edn as short, warm, and signed 'The Larkspur Pantry team'; decide does not output reply text, the app writes replies."
+    "Reply sign-off and tone are specified by R\u00f3is\u00edn as short, warm, and signed 'The Larkspur Pantry team'; decide does not output reply text, the app writes replies.",
+    "If an office-account missing-item refund exceeds \u20ac20, both Aoife and Tom\u00e1s approvals are required; decide returns approver=aoife_and_tomas."
   ]
 }

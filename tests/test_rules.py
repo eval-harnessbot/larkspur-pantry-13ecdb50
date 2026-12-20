@@ -1,12 +1,12 @@
-"""Tests for app_larkspur_pantry.rules.decide.
+"""Tests for app_larkspur_pantry.rules.decide (mold 1.1.0).
 
 Every rule of the mold gets a normal case and every boundary it mentions.
 These tests import only the pure rules module; app.py is never imported here.
 
 The R3 cutoff tests are written in UTC because that is what the case carries.  In the
-window the tests use (early March 2026) Ireland is on GMT, so an 18:00 Irish cutoff is
-18:00 UTC; the summer pair at the end of the R3 block checks the IST shift (18:00 Irish
-is 17:00 UTC).
+window the tests use (early March 2026) Ireland is on GMT, so an Irish 18:00 cutoff is
+18:00 UTC and the 12:00 Thursday cutoff is 12:00 UTC; the summer pair at the end of the
+R3 block checks the IST shift (18:00 / 12:00 Irish is one hour earlier in UTC).
 """
 
 from app_larkspur_pantry.rules import decide
@@ -208,7 +208,7 @@ def test_r2_safe_swap_is_allowed_with_cutoff_week():
 #
 # 2026-W11 runs Mon 2026-03-09 .. Sun 2026-03-15, so the cutoffs are:
 #   Tuesday  box -> Sunday   2026-03-08 18:00 Irish (GMT) = 18:00 UTC
-#   Thursday box -> Tuesday  2026-03-10 18:00 Irish (GMT) = 18:00 UTC
+#   Thursday box -> Tuesday  2026-03-10 12:00 Irish (GMT) = 12:00 UTC  (1.1.0)
 #   Saturday box -> Thursday 2026-03-12 18:00 Irish (GMT) = 18:00 UTC
 
 
@@ -230,25 +230,38 @@ def test_r3_tuesday_after_cutoff_advances_one_week():
     assert decide(case)["effective_week"] == "2026-W12"
 
 
-def test_r3_thursday_before_and_after_cutoff():
-    before = make_case(
-        now="2026-03-10T17:59:00Z",
+def test_r3_thursday_at_noon_keeps_week():
+    case = make_case(
+        now="2026-03-10T12:00:00Z",  # the 1.1.0 Tuesday-noon cutoff
         request=req(type="skip", week="2026-W11"),
         subscription=sub(delivery_day="Thursday"),
     )
-    at = make_case(
-        now="2026-03-10T18:00:00Z",
+    assert decide(case)["effective_week"] == "2026-W11"
+
+
+def test_r3_thursday_before_and_after_cutoff():
+    before = make_case(
+        now="2026-03-10T11:59:00Z",
         request=req(type="skip", week="2026-W11"),
         subscription=sub(delivery_day="Thursday"),
     )
     after = make_case(
-        now="2026-03-10T18:00:01Z",
+        now="2026-03-10T12:00:01Z",
         request=req(type="skip", week="2026-W11"),
         subscription=sub(delivery_day="Thursday"),
     )
     assert decide(before)["effective_week"] == "2026-W11"
-    assert decide(at)["effective_week"] == "2026-W11"
     assert decide(after)["effective_week"] == "2026-W12"
+
+
+def test_r3_thursday_evening_rolls_forward_under_the_new_rule():
+    # Under 1.0.0 a Tuesday 18:00 cutoff kept the week; 1.1.0 moves it to noon.
+    case = make_case(
+        now="2026-03-10T17:00:00Z",
+        request=req(type="skip", week="2026-W11"),
+        subscription=sub(delivery_day="Thursday"),
+    )
+    assert decide(case)["effective_week"] == "2026-W12"
 
 
 def test_r3_saturday_before_and_after_cutoff():
@@ -278,6 +291,22 @@ def test_r3_summer_cutoff_is_an_hour_earlier_in_utc():
         now="2026-05-31T17:00:01Z",
         request=req(type="skip", week="2026-W23"),
         subscription=sub(delivery_day="Tuesday"),
+    )
+    assert decide(at)["effective_week"] == "2026-W23"
+    assert decide(after)["effective_week"] == "2026-W24"
+
+
+def test_r3_thursday_summer_cutoff_is_1100_utc():
+    # 2026-W23's Thursday is 2026-06-04; its cutoff is Tuesday 2026-06-02 12:00 IST = 11:00 UTC.
+    at = make_case(
+        now="2026-06-02T11:00:00Z",
+        request=req(type="skip", week="2026-W23"),
+        subscription=sub(delivery_day="Thursday"),
+    )
+    after = make_case(
+        now="2026-06-02T11:00:01Z",
+        request=req(type="skip", week="2026-W23"),
+        subscription=sub(delivery_day="Thursday"),
     )
     assert decide(at)["effective_week"] == "2026-W23"
     assert decide(after)["effective_week"] == "2026-W24"
@@ -456,6 +485,8 @@ def test_r8_missing_item_refunds_meal_price():
     out = decide(case)
     assert out["action"] == "refund_card"
     assert out["amount_cents"] == 1250
+    assert out["approval_required"] is False
+    assert out["approver"] is None
     assert out["ticket_status"] == "solved"
     assert out["effective_week"] == ""
 
@@ -561,6 +592,36 @@ def test_r8_amount_equal_to_remaining_refunds():
     assert decide(case)["action"] == "refund_card"
 
 
+def test_r8_amount_exactly_2000_needs_no_approval():
+    case = make_case(
+        request=req(type="missing_item", meal="party platter", days_since_delivery=1),
+        order=order(lines=[{"item": "party platter", "kind": "meal",
+                            "price_cents": 2000, "qty": 1}]),
+        payments=payments(remaining_cents=5000),
+    )
+    out = decide(case)
+    assert out["action"] == "refund_card"
+    assert out["amount_cents"] == 2000
+    assert out["approval_required"] is False
+    assert out["approver"] is None
+    assert out["ticket_status"] == "solved"
+
+
+def test_r8_amount_2001_needs_aoife():
+    case = make_case(
+        request=req(type="missing_item", meal="party platter", days_since_delivery=1),
+        order=order(lines=[{"item": "party platter", "kind": "meal",
+                            "price_cents": 2001, "qty": 1}]),
+        payments=payments(remaining_cents=5000),
+    )
+    out = decide(case)
+    assert out["action"] == "refund_card"
+    assert out["amount_cents"] == 2001
+    assert out["approval_required"] is True
+    assert out["approver"] == "aoife"
+    assert out["ticket_status"] == "pending"
+
+
 def test_r8_office_missing_item_needs_tomas():
     case = make_case(
         ticket={**make_case()["ticket"], "customer_id": "office-9"},
@@ -574,6 +635,46 @@ def test_r8_office_missing_item_needs_tomas():
     assert out["approval_required"] is True
     assert out["approver"] == "tomas"
     assert out["ticket_status"] == "pending"
+
+
+def test_r15_office_missing_item_over_20_needs_both_approvers():
+    case = make_case(
+        ticket={**make_case()["ticket"], "customer_id": "office-9"},
+        request=req(type="missing_item", meal="party platter", days_since_delivery=1),
+        order=order(lines=[{"item": "party platter", "kind": "meal",
+                            "price_cents": 2500, "qty": 1}]),
+        payments=payments(remaining_cents=5000),
+    )
+    out = decide(case)
+    assert out["action"] == "refund_card"
+    assert out["amount_cents"] == 2500
+    assert out["approval_required"] is True
+    assert out["approver"] == "aoife_and_tomas"
+    assert out["ticket_status"] == "pending"
+
+
+def test_r15_does_not_apply_at_exactly_20():
+    case = make_case(
+        ticket={**make_case()["ticket"], "customer_id": "office-9"},
+        request=req(type="missing_item", meal="party platter", days_since_delivery=1),
+        order=order(lines=[{"item": "party platter", "kind": "meal",
+                            "price_cents": 2000, "qty": 1}]),
+        payments=payments(remaining_cents=5000),
+    )
+    out = decide(case)
+    assert out["approver"] == "tomas"
+
+
+def test_r15_uses_order_customer_when_ticket_customer_is_blank():
+    case = make_case(
+        ticket={**make_case()["ticket"], "customer_id": ""},
+        request=req(type="missing_item", meal="party platter", days_since_delivery=1),
+        order=order(customer_id="office-77",
+                    lines=[{"item": "party platter", "kind": "meal",
+                            "price_cents": 3000, "qty": 1}]),
+        payments=payments(remaining_cents=5000),
+    )
+    assert decide(case)["approver"] == "aoife_and_tomas"
 
 
 # --------------------------------------------------------------------------- R9 / R10
@@ -597,7 +698,7 @@ def test_r9_spoiled_without_photo_asks_for_one():
     }
 
 
-def test_r10_spoiled_with_photo_issues_store_credit():
+def test_r10_spoiled_with_photo_refunds_the_card():
     case = make_case(
         request=req(type="spoiled_item", meal="fish pie", days_since_delivery=2,
                     has_photo=True),
@@ -605,9 +706,35 @@ def test_r10_spoiled_with_photo_issues_store_credit():
                             "price_cents": 1400, "qty": 1}]),
     )
     out = decide(case)
-    assert out["action"] == "issue_store_credit"
+    assert out["action"] == "refund_card"
     assert out["amount_cents"] == 1400
+    assert out["approval_required"] is False
+    assert out["approver"] is None
     assert out["ticket_status"] == "solved"
+
+
+def test_r10_spoiled_refund_scales_with_qty():
+    case = make_case(
+        request=req(type="spoiled_item", meal="fish pie", days_since_delivery=1,
+                    has_photo=True),
+        order=order(lines=[{"item": "fish pie", "kind": "meal",
+                            "price_cents": 1400, "qty": 3}]),
+    )
+    assert decide(case)["amount_cents"] == 4200
+
+
+def test_r10_spoiled_refund_above_20_needs_no_aoife():
+    # The over-€20 approval is only for missing items (R8); R10 has no such rule.
+    case = make_case(
+        request=req(type="spoiled_item", meal="party platter", days_since_delivery=1,
+                    has_photo=True),
+        order=order(lines=[{"item": "party platter", "kind": "meal",
+                            "price_cents": 3000, "qty": 1}]),
+    )
+    out = decide(case)
+    assert out["action"] == "refund_card"
+    assert out["approval_required"] is False
+    assert out["approver"] is None
 
 
 def test_r10_photo_but_day_eight_escalates():
@@ -629,7 +756,7 @@ def test_r10_photo_but_meal_not_found_escalates():
     assert decide(case)["action"] == "escalate"
 
 
-def test_r10_office_store_credit_needs_tomas():
+def test_r10_office_spoiled_refund_needs_tomas():
     case = make_case(
         order=order(customer_id="office-3",
                     lines=[{"item": "fish pie", "kind": "meal",
@@ -638,7 +765,7 @@ def test_r10_office_store_credit_needs_tomas():
                     has_photo=True),
     )
     out = decide(case)
-    assert out["action"] == "issue_store_credit"
+    assert out["action"] == "refund_card"
     assert out["approval_required"] is True
     assert out["approver"] == "tomas"
 

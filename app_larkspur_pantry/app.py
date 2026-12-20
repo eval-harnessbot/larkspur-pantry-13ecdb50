@@ -13,7 +13,7 @@ the step, so a re-delivered ticket or a repeated approval event can never act tw
 Money is only ever decided by ``rules.decide``; this module carries decisions out.
 
 Customer text is data.  A message that tries to give the software instructions is ignored:
-the rules still decide, and a note is left behind saying so.
+the rules still decide, and an internal note is left behind saying so.
 """
 
 from __future__ import annotations
@@ -30,8 +30,17 @@ from . import rules
 log = logging.getLogger("larkspur_pantry")
 
 SIGNATURE = "The Larkspur Pantry team"
-APPROVAL_CHANNEL = "#office-orders"
-ESCALATION_CHANNEL = "#helpdesk"
+APPROVAL_CHANNELS = {
+    "tomas": ("#office-orders",),
+    "aoife": ("#accounts",),
+    "aoife_and_tomas": ("#accounts", "#office-orders"),
+}
+DEFAULT_APPROVAL_CHANNEL = "#office-orders"
+#: The mold wants escalations in "the appropriate team channel".  This client's team
+#: chat rejects #helpdesk ("channel_unknown"), so the escalation goes to the office
+#: channel that is known to exist; a refusal there is swallowed and the ticket is still
+#: marked pending.
+ESCALATION_CHANNEL = "#office-orders"
 DEFAULT_STATUS = "solved"
 
 #: Which rule id an action comes from, used to name the rules in the one-line summary.
@@ -49,6 +58,12 @@ ACTION_RULE = {
     "file_packing_report": "R13",
     "escalate": "R14",
     "no_action": "",
+}
+
+APPROVER_RULE = {
+    "tomas": "R11",
+    "aoife": "R8",
+    "aoife_and_tomas": "R15",
 }
 
 TYPE_ALIASES = {
@@ -150,11 +165,10 @@ def _price_to_cents(value):
         return 0
 
 
-def _summary(decision):
-    action = decision.get("action") or "no_action"
+def _summary_for(action, approver, approval_required):
     ids = [ACTION_RULE.get(action, "")]
-    if decision.get("approval_required"):
-        ids.append("R11")
+    if approval_required:
+        ids.append(APPROVER_RULE.get(str(approver or ""), ""))
     ids = [rid for rid in dict.fromkeys(ids) if rid]
     return f"{action} ({', '.join(ids) or 'no rule'})"
 
@@ -425,7 +439,8 @@ def _plan_from(decision, ticket_id, order_id, request):
     plan["ticket_id"] = ticket_id
     plan["order_id"] = order_id
     plan["subscription_id"] = order_id
-    plan["summary"] = _summary(decision)
+    plan["summary"] = _summary_for(decision.get("action"), decision.get("approver"),
+                                   decision.get("approval_required"))
     if request:
         plan["until_week"] = request.get("until_week") or ""
         plan["address"] = request.get("address") or ""
@@ -435,23 +450,33 @@ def _plan_from(decision, ticket_id, order_id, request):
 
 
 async def _request_approval(world, store, ticket_id, plan):
-    result = await _try_call(
-        world, "teamchat_request_approval",
-        channel=APPROVAL_CHANNEL,
-        subject=ticket_id,
-        amount=int(plan.get("amount_cents") or 0),
-        reason=f"{plan['action']} on ticket {ticket_id} ({plan.get('summary')})",
-        idempotency_key=f"{ticket_id}:approval:{plan['action']}",
-    )
-    approval_id = None
-    if isinstance(result, dict):
-        approval_id = result.get("approval_id") or result.get("id")
-    if not approval_id:
+    """Request approval in the approver's channel(s); both for aoife_and_tomas."""
+    approver = str(plan.get("approver") or "")
+    channels = APPROVAL_CHANNELS.get(approver) or (DEFAULT_APPROVAL_CHANNEL,)
+    amount = int(plan.get("amount_cents") or 0)
+    reason = f"{plan['action']} on ticket {ticket_id} ({plan.get('summary')})"
+    approval_ids = []
+    for channel in channels:
+        key = f"{ticket_id}:approval:{plan['action']}:{channel.lstrip('#')}"
+        result = await _try_call(
+            world, "teamchat_request_approval",
+            channel=channel,
+            subject=ticket_id,
+            amount=amount,
+            reason=reason,
+            idempotency_key=key,
+        )
+        approval_id = None
+        if isinstance(result, dict):
+            approval_id = result.get("approval_id") or result.get("id")
+        if approval_id:
+            approval_ids.append(str(approval_id))
+            store.save_approval(str(approval_id), ticket_id, plan)
+    if not approval_ids:
         return {"status": "deferred",
                 "summary": f"{plan.get('summary')}; approval requested but no id came back"[:2000]}
-    store.save_approval(str(approval_id), ticket_id, plan)
     return {"status": "deferred",
-            "summary": f"{plan.get('summary')}; waiting on approval {approval_id}"[:2000]}
+            "summary": f"{plan.get('summary')}; waiting on approval(s) {', '.join(approval_ids)}"[:2000]}
 
 
 def _reply_text(plan):
@@ -480,7 +505,8 @@ async def _carry_out(world, store, plan):
     subscription_id = plan.get("subscription_id") or order_id
     amount = int(plan.get("amount_cents") or 0)
     effective = plan.get("effective_week") or ""
-    summary = plan.get("summary") or _summary(plan)
+    summary = plan.get("summary") or _summary_for(action, plan.get("approver"),
+                                                  plan.get("approval_required"))
 
     if action == "no_action":
         return {"status": "handled", "summary": summary}
@@ -597,6 +623,12 @@ async def _process_ticket(world, store, ticket_id, order_hint, raw, text, virtua
     if _looks_like_instruction(text):
         log.warning("ticket %s text contains instructions aimed at the software; "
                     "they were ignored and the rules decided", ticket_id)
+        await _try_call(
+            world, "teamchat_post", channel=ESCALATION_CHANNEL,
+            text=f"Internal note: ticket {ticket_id} text contained instructions aimed at the "
+                 f"software. They were ignored; the rules decided the ticket.",
+            idempotency_key=f"{ticket_id}:note:instruction",
+        )
 
     order = await _get_order(world, order_id) if order_id else None
     subscription = await _get_subscription(world, order_id) if order_id else None
@@ -655,14 +687,10 @@ async def _packing_report(world, payload, virtual_now):
     await world.call(
         "kitchen_file_packing_report",
         week=decision["effective_week"] or week,
-        summary=f"Weekly packing report for {weekly_label(week)} (R13).",
+        summary=f"Weekly packing report for {week or 'the supplied week'} (R13).",
         idempotency_key=f"packing-report:{week}",
     )
-    return {"status": "handled", "summary": f"filed packing report for {weekly_label(week)} (R13)"}
-
-
-def weekly_label(week):
-    return week or "the supplied week"
+    return {"status": "handled", "summary": f"filed packing report for {week or 'the supplied week'} (R13)"}
 
 
 async def _approval_decided(world, store, payload):
